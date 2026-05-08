@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Memereact Overlay</title>
+    <style>
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        background: transparent;
+      }
+
+      #overlay-root {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: transparent;
+        transform-origin: top left;
+      }
+
+      .effect-instance {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+      }
+
+      .media {
+        position: absolute;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      .enter-pop {
+        animation: enter-pop 160ms ease-out both;
+      }
+
+      .enter-fade {
+        animation: fade-in 180ms ease-out both;
+      }
+
+      .exit-fade {
+        animation: fade-out 300ms ease-in both;
+      }
+
+      @keyframes enter-pop {
+        from {
+          opacity: 0;
+          transform: scale(0.92);
+        }
+        to {
+          opacity: 1;
+          transform: scale(1);
+        }
+      }
+
+      @keyframes fade-in {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+
+      @keyframes fade-out {
+        from {
+          opacity: 1;
+        }
+        to {
+          opacity: 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="overlay-root"></div>
+    <script>
+      const root = document.getElementById('overlay-root')
+      const instances = new Map()
+      const trackState = new Map()
+      const canvas = { width: 1920, height: 1080, fullscreen: true, safeAreaPercent: 20 }
+      let audioConfig = null
+
+      function fitCanvas() {
+        if (canvas.fullscreen) {
+          canvas.width = Math.max(1, window.innerWidth)
+          canvas.height = Math.max(1, window.innerHeight)
+          root.style.width = `${canvas.width}px`
+          root.style.height = `${canvas.height}px`
+          root.style.transform = 'none'
+          return
+        }
+
+        root.style.width = `${canvas.width}px`
+        root.style.height = `${canvas.height}px`
+        root.style.transform = `scale(${Math.min(window.innerWidth / canvas.width, window.innerHeight / canvas.height)})`
+      }
+
+      window.addEventListener('resize', fitCanvas)
+      fitCanvas()
+
+      function sendOverlayEvent(event) {
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify(event))
+        }
+      }
+
+      function trackName(item) {
+        if (item.track) return item.track
+        if (item.type === 'video') return 'video'
+        return 'sfx'
+      }
+
+      function effectiveVolume(bindingVolume, item) {
+        const track = trackName(item)
+        const master = audioConfig?.master_volume ?? 1
+        const trackVolume = audioConfig?.tracks?.[track]?.volume ?? 1
+        return master * trackVolume * bindingVolume * (item.volume ?? 1)
+      }
+
+      function registerTrackNode(instanceId, item, node, bindingVolume) {
+        const track = trackName(item)
+        const config = audioConfig?.tracks?.[track] ?? { max_concurrency: 1 }
+        const state = trackState.get(track) ?? { active: new Map() }
+        trackState.set(track, state)
+
+        while (state.active.size >= (config.max_concurrency ?? 1)) {
+          const oldest = state.active.keys().next().value
+          if (!oldest) break
+          fadeAndStop(state.active.get(oldest), item.fade_out_ms ?? 120)
+          state.active.delete(oldest)
+        }
+
+        node.volume = Math.max(0, Math.min(1, effectiveVolume(bindingVolume, item)))
+        state.active.set(`${instanceId}:${item.id}`, node)
+      }
+
+      function unregisterTrackNode(instanceId, item) {
+        const state = trackState.get(trackName(item))
+        state?.active.delete(`${instanceId}:${item.id}`)
+      }
+
+      function applyCanvasConfig(config) {
+        if (!config) return
+        canvas.fullscreen = config.fullscreen ?? true
+        canvas.safeAreaPercent = Math.max(0, Math.min(45, config.safe_area_percent ?? 20))
+        if (!canvas.fullscreen) {
+          canvas.width = Math.max(1, config.width ?? 1920)
+          canvas.height = Math.max(1, config.height ?? 1080)
+        }
+        fitCanvas()
+      }
+
+      function safeRect() {
+        const insetX = Math.floor(canvas.width * (canvas.safeAreaPercent / 100))
+        const insetY = Math.floor(canvas.height * (canvas.safeAreaPercent / 100))
+        return {
+          left: insetX,
+          top: insetY,
+          width: Math.max(1, canvas.width - insetX * 2),
+          height: Math.max(1, canvas.height - insetY * 2),
+        }
+      }
+
+      function intrinsicSize(element, item) {
+        if (element?.tagName === 'VIDEO' && element.videoWidth && element.videoHeight) {
+          return { width: element.videoWidth, height: element.videoHeight }
+        }
+        if (element?.tagName === 'IMG' && element.naturalWidth && element.naturalHeight) {
+          return { width: element.naturalWidth, height: element.naturalHeight }
+        }
+        return {
+          width: Math.max(1, item.size?.width ?? 384),
+          height: Math.max(1, item.size?.height ?? 216),
+        }
+      }
+
+      function smartSize(element, item, bounds) {
+        const source = intrinsicSize(element, item)
+        const maxWidth = Math.max(1, Math.min(bounds.width, canvas.width / 5))
+        const maxHeight = Math.max(1, Math.min(bounds.height, canvas.height / 5))
+        const scale = Math.min(maxWidth / source.width, maxHeight / source.height)
+        return {
+          width: Math.max(1, Math.round(source.width * scale)),
+          height: Math.max(1, Math.round(source.height * scale)),
+        }
+      }
+
+      function mediaLayout(item, element) {
+        const mode = item.display_mode ?? 'random'
+        if (mode === 'fullscreen') {
+          return {
+            left: 0,
+            top: 0,
+            width: canvas.width,
+            height: canvas.height,
+            objectFit: item.size?.mode === 'stretch' ? 'fill' : 'contain',
+          }
+        }
+
+        const bounds = safeRect()
+        const size =
+          item.size?.mode === 'smart' || !item.size
+            ? smartSize(element, item, bounds)
+            : {
+                width: Math.max(1, Math.min(bounds.width, item.size.width)),
+                height: Math.max(1, Math.min(bounds.height, item.size.height)),
+              }
+        const width = size.width
+        const height = size.height
+
+        if (mode === 'fixed') {
+          return {
+            left: Math.max(bounds.left, Math.min(bounds.left + bounds.width - width, item.position?.x ?? bounds.left)),
+            top: Math.max(bounds.top, Math.min(bounds.top + bounds.height - height, item.position?.y ?? bounds.top)),
+            width,
+            height,
+            objectFit: item.size?.mode === 'stretch' ? 'fill' : 'contain',
+          }
+        }
+
+        const existingLeft = Number(element?.dataset.randomLeft)
+        const existingTop = Number(element?.dataset.randomTop)
+        if (Number.isFinite(existingLeft) && Number.isFinite(existingTop)) {
+          return {
+            left: Math.max(bounds.left, Math.min(bounds.left + bounds.width - width, existingLeft)),
+            top: Math.max(bounds.top, Math.min(bounds.top + bounds.height - height, existingTop)),
+            width,
+            height,
+            objectFit: item.size?.mode === 'stretch' ? 'fill' : 'contain',
+          }
+        }
+        const left = bounds.left + Math.floor(Math.random() * Math.max(1, bounds.width - width))
+        const top = bounds.top + Math.floor(Math.random() * Math.max(1, bounds.height - height))
+        if (element) {
+          element.dataset.randomLeft = `${left}`
+          element.dataset.randomTop = `${top}`
+        }
+
+        return {
+          left,
+          top,
+          width,
+          height,
+          objectFit: item.size?.mode === 'stretch' ? 'fill' : 'contain',
+        }
+      }
+
+      function applyVisualLayout(element, item) {
+        const layout = mediaLayout(item, element)
+        element.style.left = `${layout.left}px`
+        element.style.top = `${layout.top}px`
+        element.style.width = `${layout.width}px`
+        element.style.height = `${layout.height}px`
+        element.style.opacity = `${item.opacity ?? 1}`
+        element.style.zIndex = `${item.z_index ?? 10}`
+        element.style.objectFit = layout.objectFit
+      }
+
+      function createMediaElement(instanceId, item, bindingVolume) {
+        let element
+        if (item.type === 'audio') {
+          element = document.createElement('audio')
+        } else if (item.type === 'video') {
+          element = document.createElement('video')
+          element.muted = Boolean(item.muted)
+          element.playbackRate = item.playback_rate ?? 1
+        } else {
+          element = document.createElement('img')
+        }
+
+        element.dataset.mediaId = item.id
+        element.className = `media enter-${item.enter_animation ?? 'none'}`
+        element.src = item.asset_url
+        element.loop = Boolean(item.loop)
+
+        if (item.type !== 'audio') {
+          applyVisualLayout(element, item)
+          element.addEventListener(item.type === 'video' ? 'loadedmetadata' : 'load', () => applyVisualLayout(element, item), { once: true })
+        }
+
+        if (item.type === 'audio' || item.type === 'video') {
+          registerTrackNode(instanceId, item, element, bindingVolume)
+          element.addEventListener('ended', () => finishMedia(instanceId, item, 'media_end'), { once: true })
+        }
+
+        element.addEventListener('error', () => {
+          sendOverlayEvent({
+            type: 'media_error',
+            instance_id: instanceId,
+            media_id: item.id,
+            error: 'load_or_play_failed',
+          })
+          finishMedia(instanceId, item, 'error')
+        })
+
+        return element
+      }
+
+      async function playElement(element, instanceId, item) {
+        if (item.type !== 'audio' && item.type !== 'video') return
+        try {
+          await element.play()
+        } catch (error) {
+          sendOverlayEvent({
+            type: 'media_error',
+            instance_id: instanceId,
+            media_id: item.id,
+            error: 'play_failed',
+          })
+        }
+      }
+
+      function playEffect(command) {
+        applyCanvasConfig(command.canvas_config)
+        audioConfig = command.audio_config
+        if (command.retrigger_policy === 'restart') {
+          stopBinding(command.binding_id, 'fade')
+        }
+
+        const container = document.createElement('div')
+        container.className = 'effect-instance'
+        container.dataset.instanceId = command.instance_id
+        container.dataset.bindingId = command.binding_id
+        root.appendChild(container)
+
+        const instance = {
+          id: command.instance_id,
+          bindingId: command.binding_id,
+          container,
+          media: new Map(),
+          timers: new Set(),
+          remaining: 0,
+        }
+        instances.set(command.instance_id, instance)
+
+        if (command.play_mode === 'sequence') {
+          playSequence(command, instance, 0)
+        } else {
+          for (const item of command.media_items) {
+            scheduleMedia(command, instance, item)
+          }
+        }
+      }
+
+      function playSequence(command, instance, index) {
+        const item = command.media_items[index]
+        if (!item) {
+          disposeInstance(instance.id, 'completed')
+          return
+        }
+        scheduleMedia(command, instance, item, () => playSequence(command, instance, index + 1))
+      }
+
+      function scheduleMedia(command, instance, item, onFinished) {
+        instance.remaining += 1
+        const timer = window.setTimeout(() => {
+          instance.timers.delete(timer)
+          const element = createMediaElement(instance.id, item, command.binding_volume)
+          instance.media.set(item.id, { item, element, onFinished })
+          if (item.type !== 'audio') {
+            instance.container.appendChild(element)
+          }
+          playElement(element, instance.id, item)
+          scheduleEnd(instance.id, item)
+        }, item.delay_ms ?? 0)
+        instance.timers.add(timer)
+      }
+
+      function scheduleEnd(instanceId, item) {
+        const duration =
+          item.end_policy === 'duration'
+            ? item.duration_ms ?? 3000
+            : item.duration_ms ?? item.fallback_duration_ms ?? 10000
+
+        if (item.end_policy === 'manual' || item.end_policy === 'media_end') {
+          if (item.type === 'image' || item.type === 'gif') {
+            setFinishTimer(instanceId, item, duration)
+          }
+          return
+        }
+
+        setFinishTimer(instanceId, item, duration)
+      }
+
+      function setFinishTimer(instanceId, item, duration) {
+        const instance = instances.get(instanceId)
+        if (!instance) return
+        const timer = window.setTimeout(() => {
+          instance.timers.delete(timer)
+          finishMedia(instanceId, item, 'completed')
+        }, duration)
+        instance.timers.add(timer)
+      }
+
+      function finishMedia(instanceId, item, reason) {
+        const instance = instances.get(instanceId)
+        if (!instance) return
+        const entry = instance.media.get(item.id)
+        if (!entry) return
+
+        const element = entry.element
+        if (item.type === 'audio' || item.type === 'video') {
+          fadeAndStop(element, item.fade_out_ms ?? 200)
+          unregisterTrackNode(instanceId, item)
+        }
+
+        if (item.type !== 'audio') {
+          element.classList.add(`exit-${item.exit_animation ?? 'fade'}`)
+          window.setTimeout(() => element.remove(), 320)
+        }
+
+        instance.media.delete(item.id)
+        instance.remaining -= 1
+        entry.onFinished?.()
+
+        if (instance.remaining <= 0) {
+          disposeInstance(instanceId, reason)
+        }
+      }
+
+      function fadeAndStop(element, fadeMs) {
+        const initialVolume = element.volume ?? 1
+        const startedAt = performance.now()
+
+        function step(now) {
+          const progress = Math.min(1, (now - startedAt) / Math.max(1, fadeMs))
+          element.volume = initialVolume * (1 - progress)
+          if (progress < 1) {
+            requestAnimationFrame(step)
+          } else {
+            hardStop(element)
+          }
+        }
+
+        if (fadeMs > 0 && !element.paused) {
+          requestAnimationFrame(step)
+        } else {
+          hardStop(element)
+        }
+      }
+
+      function hardStop(element) {
+        try {
+          element.pause()
+          element.currentTime = 0
+          element.removeAttribute('src')
+          element.load()
+        } catch {
+          element.remove()
+        }
+      }
+
+      function stopBinding(bindingId, mode) {
+        for (const instance of [...instances.values()]) {
+          if (instance.bindingId === bindingId) {
+            stopInstance(instance.id, mode)
+          }
+        }
+      }
+
+      function stopInstance(instanceId, mode) {
+        const instance = instances.get(instanceId)
+        if (!instance) return
+        for (const timer of instance.timers) clearTimeout(timer)
+        for (const { item } of [...instance.media.values()]) {
+          finishMedia(instanceId, item, mode === 'immediate' ? 'stopped' : 'fade_stopped')
+        }
+        disposeInstance(instanceId, 'stopped')
+      }
+
+      function disposeInstance(instanceId, reason) {
+        const instance = instances.get(instanceId)
+        if (!instance) return
+        for (const timer of instance.timers) clearTimeout(timer)
+        for (const { item, element } of instance.media.values()) {
+          if (item.type === 'audio' || item.type === 'video') {
+            unregisterTrackNode(instanceId, item)
+            hardStop(element)
+          }
+          element.remove()
+        }
+        instance.container.remove()
+        instances.delete(instanceId)
+        sendOverlayEvent({
+          type: 'effect_finished',
+          instance_id: instanceId,
+          binding_id: instance.bindingId,
+          reason,
+        })
+      }
+
+      function stopAll(mode) {
+        for (const instanceId of [...instances.keys()]) {
+          stopInstance(instanceId, mode)
+        }
+        trackState.clear()
+        root.replaceChildren()
+      }
+
+      const pathParts = location.pathname.split('/').filter(Boolean)
+      const lastPathPart = pathParts.at(-1)
+      const projectId = lastPathPart && lastPathPart !== 'overlay' ? lastPathPart : 'default'
+      let socket
+
+      function connect() {
+        socket = new WebSocket(`ws://${location.host}/ws/${projectId}`)
+        socket.addEventListener('message', (event) => {
+          const command = JSON.parse(event.data)
+          if (command.type === 'play_effect') playEffect(command)
+          if (command.type === 'stop_effect') stopInstance(command.instance_id, command.mode)
+          if (command.type === 'stop_all') stopAll(command.mode)
+        })
+        socket.addEventListener('close', () => window.setTimeout(connect, 1000))
+      }
+
+      window.addEventListener('beforeunload', () => stopAll('immediate'))
+      connect()
+    </script>
+  </body>
+</html>
